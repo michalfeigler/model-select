@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Claude token use on this machine by model, from the Claude Code session transcripts. Counts only, no content.
+
+  token-report [--days 7] [--config-dir DIR]
+
+Shows, per model and per main session or delegated agent: tokens (input, cache and output together), share, steps,
+median context per step. Use it to see whether routing moves work off the most expensive model.
+
+Transcripts are read from DIR/projects/**/*.jsonl. DIR is --config-dir, else CLAUDE_CONFIG_DIR, else the config
+folder this script was installed into (the folder above model-select/), else ~/.claude.
+
+Known limit: "agent" means a step recorded as a sidechain (an agent started with the Agent tool inside a session).
+A top-level headless session (claude -p) is counted as "main", even when it was started as a worker by another
+session, so such workers are counted as conversations, not as agents.
+"""
+import argparse, calendar, collections, glob, json, os, time
+
+p = argparse.ArgumentParser(); p.add_argument("--days", type=int, default=7); p.add_argument("--config-dir", default="")
+a = p.parse_args()
+_ms = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_installed = os.path.dirname(_ms) if os.path.basename(_ms) == "model-select" and os.path.isfile(os.path.join(os.path.dirname(_ms), "settings.json")) else ""
+CFG = a.config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or _installed or os.path.expanduser("~/.claude")
+FILES = glob.glob(os.path.join(CFG, "projects", "**", "*.jsonl"), recursive=True)
+cut = time.time() - a.days * 86400
+
+
+def _old(e):
+    # True when the record is older than the window. The window is applied per record, not per file, so a long
+    # conversation touched inside the window is not counted in full.
+    ts = e.get("timestamp") or ""
+    try: return calendar.timegm(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S")) < cut
+    except ValueError: return False
+
+
+tot = collections.defaultdict(lambda: [0, 0]); ctx = collections.defaultdict(list); seen = set()
+for f in FILES:
+    if os.path.getmtime(f) < cut: continue
+    for l in open(f, errors="ignore"):
+        if '"usage"' not in l: continue
+        try: e = json.loads(l)
+        except ValueError: continue
+        m = e.get("message") or {}; u = m.get("usage"); mid = m.get("id")
+        if not u or not m.get("model") or m["model"].startswith("<") or mid in seen: continue
+        if _old(e): continue
+        seen.add(mid)
+        c = u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
+        k = (m["model"], "agent" if e.get("isSidechain") else "main")
+        tot[k][0] += c + u.get("output_tokens", 0); tot[k][1] += 1; ctx[k].append(c)
+g = sum(v[0] for v in tot.values()) or 1
+print("Last %d days. Tokens are input, cache and output together." % a.days)
+print("%-20s %-6s %10s %7s %7s %14s" % ("model", "where", "tokens M", "share", "steps", "median ctx k"))
+for k, v in sorted(tot.items(), key=lambda x: -x[1][0]):
+    c = sorted(ctx[k])
+    print("%-20s %-6s %10.0f %6.1f%% %7d %14.0f" % (k[0], k[1], v[0] / 1e6, 100 * v[0] / g, v[1], c[len(c) // 2] / 1e3))
+# Context block: does a session stay under a 300k context? Same window and de-duplication as above.
+seen2 = set(); st = {"main": [], "agent": []}; comp = {"main": 0, "agent": 0}
+for f in FILES:
+    if os.path.getmtime(f) < cut: continue
+    fk = "agent" if "/subagents/" in f else "main"
+    for l in open(f, errors="ignore"):
+        if '"compact_boundary"' in l:
+            try: e = json.loads(l)
+            except ValueError: continue
+            if not _old(e) and e.get("type") == "system" and e.get("subtype") == "compact_boundary" and (e.get("compactMetadata") or {}).get("trigger") != "manual": comp[fk] += 1
+            continue
+        if '"usage"' not in l: continue
+        try: e = json.loads(l)
+        except ValueError: continue
+        m = e.get("message") or {}; u = m.get("usage"); mid = m.get("id")
+        if not u or not m.get("model") or m["model"].startswith("<") or mid in seen2: continue
+        if _old(e): continue
+        seen2.add(mid)
+        c = u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
+        st["agent" if e.get("isSidechain") else "main"].append((c, c + u.get("output_tokens", 0)))
+print()
+print("Context per step, same window. Share is of tokens in steps with context over 300k.")
+print("%-8s %9s %10s %11s %10s %10s %12s" % ("where", "steps", "tokens M", "over 300k", "max ctx k", "p90 ctx k", "auto compact"))
+for k, name in (("main", "main"), ("agent", "agents")):
+    s = st[k]; cs = sorted(x[0] for x in s); t = sum(x[1] for x in s)
+    over = sum(x[1] for x in s if x[0] > 300000)
+    print("%-8s %9d %10.0f %10.1f%% %10.0f %10.0f %12d" % (name, len(s), t / 1e6, 100.0 * over / t if t else 0,
+          (cs[-1] if cs else 0) / 1e3, (cs[min(int(len(cs) * .9), len(cs) - 1)] if cs else 0) / 1e3, comp[k]))

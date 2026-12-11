@@ -1,0 +1,3 @@
+#!/bin/bash
+# Command-line entry for local_model.py (one checked task on the local model). See local_model.py for usage.
+exec python3 "$(cd "$(dirname "$0")" && pwd)/local_model.py" "$@"

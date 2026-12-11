@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Weekly Model-Select measurement: token share per model for the last 7 days and the routing outcomes.
+
+Appends the full reports to MODEL_SELECT_HOME/logs/model-select-weekly.log and writes a one-line summary to
+MODEL_SELECT_HOME/logs/model-select-latest.txt, which the SessionStart hook shows to every new session.
+MODEL_SELECT_HOME defaults to the folder above this script's bin/.
+
+Optional baseline: put one line of text in MODEL_SELECT_HOME/baseline.txt (for example your own shares before
+routing) and it is added to the summary line.
+
+Example crontab line (Mondays at 08:07), with your own path:
+  7 8 * * 1 /path/to/.claude/model-select/bin/model-select-weekly
+"""
+import os, re, subprocess, sys, time
+
+BIN = os.path.dirname(os.path.abspath(__file__))
+HOME = os.environ.get("MODEL_SELECT_HOME") or os.path.dirname(BIN)
+LOGS = os.path.join(HOME, "logs")
+os.makedirs(LOGS, exist_ok=True)
+tok = subprocess.run([sys.executable, os.path.join(BIN, "token-report"), "--days", "7"], capture_output=True, text=True).stdout
+rou = subprocess.run([sys.executable, os.path.join(BIN, "route-log"), "report", "--days", "7"], capture_output=True, text=True).stdout
+share = {}
+for line in tok.splitlines():
+    m = re.match(r"claude-(opus|fable|sonnet|haiku)\S*\s+\S+\s+\d+\s+([\d.]+)%", line)
+    if m: share[m.group(1)] = share.get(m.group(1), 0.0) + float(m.group(2))
+day = time.strftime("%Y-%m-%d")
+baseline = ""
+try:
+    with open(os.path.join(HOME, "baseline.txt")) as f:
+        baseline = " (baseline: %s)" % f.read().strip()
+except OSError:
+    pass
+with open(os.path.join(LOGS, "model-select-weekly.log"), "a") as f:
+    f.write("\n==== %s\n%s\n%s" % (day, tok, rou))
+with open(os.path.join(LOGS, "model-select-latest.txt"), "w") as f:
+    f.write("Model-Select, 7 days to %s, share of Claude tokens: Opus %.1f %%, Fable %.1f %%, Sonnet %.1f %%, Haiku %.1f %%%s. Detail: %s\n"
+            % (day, share.get("opus", 0), share.get("fable", 0), share.get("sonnet", 0), share.get("haiku", 0), baseline,
+               os.path.join(LOGS, "model-select-weekly.log")))
+print(open(os.path.join(LOGS, "model-select-latest.txt")).read().strip())

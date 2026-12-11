@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Record one routing decision and its outcome, so model routing can be reviewed on evidence.
+
+  route-log add --task classify --model gemma --items 400 --outcome accepted [--note "sample 20, 0 wrong"]
+  route-log report [--days 30]
+
+task: short lower-case words for the kind of work (classify, extract, translate, draft, build, lookup, review, plan ...)
+model: code | haiku | sonnet | opus | fable | a local model name from local-models.json
+outcome: accepted | redone_same | escalated | failed
+Never put content, names or private data in --note: counts and reasons only.
+
+The log is MODEL_SELECT_HOME/logs/routing.jsonl; MODEL_SELECT_HOME defaults to the folder above this script's bin/.
+"""
+import argparse, collections, json, os, sys, time
+
+HOME = os.environ.get("MODEL_SELECT_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LOG = os.path.join(HOME, "logs", "routing.jsonl")
+OUT = ["accepted", "redone_same", "escalated", "failed"]
+
+
+def models():
+    base = ["code", "haiku", "sonnet", "opus", "fable"]
+    try:
+        with open(os.path.join(HOME, "local-models.json")) as f:
+            base += [k for k in json.load(f).get("models", {}) if k not in base]
+    except (OSError, ValueError):
+        pass
+    return base
+
+
+def main():
+    p = argparse.ArgumentParser(prog="route-log")
+    s = p.add_subparsers(dest="cmd", required=True)
+    a = s.add_parser("add")
+    a.add_argument("--task", required=True); a.add_argument("--model", required=True, choices=models())
+    a.add_argument("--items", type=int, default=1); a.add_argument("--outcome", required=True, choices=OUT)
+    a.add_argument("--note", default="")
+    r = s.add_parser("report"); r.add_argument("--days", type=int, default=30)
+    g = p.parse_args()
+    if g.cmd == "add":
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "epoch": int(time.time()), "task": g.task[:40],
+                                "model": g.model, "items": g.items, "outcome": g.outcome, "note": g.note[:200]}) + "\n")
+        print("logged"); return 0
+    cut = time.time() - g.days * 86400
+    c = collections.defaultdict(lambda: collections.Counter())
+    if os.path.exists(LOG):
+        for l in open(LOG):
+            try: e = json.loads(l)
+            except ValueError: continue
+            if e.get("epoch", 0) >= cut:
+                c[(e["task"], e["model"])][e["outcome"]] += 1
+                c[(e["task"], e["model"])]["items"] += e.get("items", 1)
+    print("%-14s %-7s %6s %9s %9s %10s %7s" % ("task", "model", "runs", "accepted", "escalated", "redone", "items"))
+    for (t, m), v in sorted(c.items()):
+        runs = sum(v[o] for o in OUT)
+        print("%-14s %-7s %6d %9d %9d %10d %7d" % (t, m, runs, v["accepted"], v["escalated"] + v["failed"], v["redone_same"], v["items"]))
+    if not c: print("(no entries in the last %d days)" % g.days)
+    return 0
+
+
+sys.exit(main())

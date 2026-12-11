@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+"""local-batch: run a list of items through a local model with a JSON schema, check every answer by code.
+
+  local-batch run --model NAME --task task.txt --schema schema.json --in items.jsonl --out answers.jsonl
+                  [--verbatim FIELD,FIELD] [--context 16384] [--parallel 4] [--max-tokens 1200]
+                  [--no-think] [--think] [--sample 20] [--label name] [--keep-loaded]
+  local-batch status
+  local-batch restore
+
+NAME is a key of "models" in MODEL_SELECT_HOME/local-models.json (shipped: gemma, qwen).
+Input lines: {"id": ..., "text": ...} plus any extra fields (passed through to the output).
+Output lines: id, status (ok / unsure / error), answer, reason, seconds, model, plus the extra fields.
+Only the local server named in local-models.json is contacted (default http://127.0.0.1:1234/v1, an
+OpenAI-compatible server such as LM Studio). The run log holds counts and timing, never content.
+
+With the LM Studio command line (lms) present, the script loads the wanted model, holds a lock, and puts the
+default model back afterwards. Without it, it uses the server as it is: the model must already be loaded under
+the configured name, and nothing is loaded or unloaded.
+
+Requires the Python package `requests`. MODEL_SELECT_HOME defaults to the folder above this script's bin/.
+Exit code: 0 finished, 1 could not start (server not reachable, load average, model busy, load failed).
+"""
+import argparse, concurrent.futures as cf, fcntl, json, os, random, re, signal, statistics
+import subprocess, sys, threading, time, unicodedata, urllib.request, warnings
+
+warnings.filterwarnings("ignore")
+try:
+    import requests  # noqa: E402
+except ImportError:
+    requests = None
+
+HOME = os.environ.get("MODEL_SELECT_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _config():
+    c = {"api": "http://127.0.0.1:1234/v1", "lms_cli": "~/.lmstudio/bin/lms", "default_model": "gemma",
+         "default_identifier": "local-default", "default_context": 8192, "default_parallel": 4, "load_limit": 8.0,
+         "models": {"gemma": "gemma-4-26b-a4b-it-mlx", "qwen": "qwen3.6-35b-a3b-mlx"}}
+    try:
+        with open(os.path.join(HOME, "local-models.json")) as f:
+            c.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    return c
+
+
+CFG = _config()
+API = os.environ.get("LOCAL_MODEL_API") or CFG["api"].rstrip("/")
+LMS = os.path.expanduser(os.environ.get("LMS_CLI") or CFG["lms_cli"])
+MANAGED = os.path.isfile(LMS) and os.access(LMS, os.X_OK)
+LOCK = os.path.join(HOME, "local-batch.lock")
+LOGFILE = os.path.join(HOME, "logs", "local-batch.jsonl")
+MODELS = dict(CFG["models"])
+DEFAULT_KEY = CFG["default_model"]
+DEFAULT_ID = CFG["default_identifier"]
+DEFAULT_CTX, DEFAULT_PAR = int(CFG["default_context"]), int(CFG["default_parallel"])
+LOAD_LIMIT = float(CFG["load_limit"])
+
+_think = re.compile(r"<think>.*?</think>", re.S)
+
+
+def eprint(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def server_models():
+    """Model ids the server lists on /v1/models, or None when it does not answer."""
+    try:
+        # urllib, not requests: reachability must not depend on an optional package
+        with urllib.request.urlopen(API + "/models", timeout=5) as r:
+            return [m.get("id") for m in json.loads(r.read().decode("utf-8")).get("data", [])]
+    except Exception:
+        return None
+
+
+# ---------- LM Studio state (only when lms is present) ----------
+def lms_ps():
+    """List of loaded models as dicts (identifier, modelKey, contextLength, parallel, status, type)."""
+    if not MANAGED:
+        return []
+    r = subprocess.run([LMS, "ps", "--json"], capture_output=True, text=True, timeout=60)
+    try:
+        return json.loads(r.stdout or "[]")
+    except ValueError:
+        return []
+
+
+def chat_models(ps=None):
+    return [m for m in (ps if ps is not None else lms_ps()) if m.get("type", "llm") == "llm"]
+
+
+def status_text():
+    listed = server_models()
+    out = {"server": API, "reachable": listed is not None, "managed_by_lms": MANAGED,
+           "server_lists": listed or [], "configured_models": MODELS,
+           "loaded": [{k: m.get(k) for k in ("identifier", "modelKey", "contextLength", "parallel", "status")}
+                      for m in lms_ps()],
+           "load_average_1min": round(os.getloadavg()[0], 2)}
+    if requests is None:
+        out["problem"] = "the Python package requests is not installed"
+    return out
+
+
+def mem_snapshot():
+    """(used_gb, free_pct): used = wired + active + compressor pages, from vm_stat; free pct from memory_pressure."""
+    try:
+        v = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=10).stdout
+        ps = int(re.search(r"page size of (\d+)", v).group(1))
+
+        def g(k):
+            return int(re.search(k + r":\s+(\d+)", v).group(1))
+        used = (g("Pages wired down") + g("Pages active") + g("Pages occupied by compressor")) * ps / 1e9
+        m = subprocess.run(["memory_pressure", "-Q"], capture_output=True, text=True, timeout=10).stdout
+        free = int(re.search(r"free percentage:\s*(\d+)", m).group(1))
+        return used, free
+    except Exception:
+        return None, None
+
+
+class MemSampler(threading.Thread):
+    def __init__(self, every=3.0):
+        super().__init__(daemon=True)
+        self.every, self.stop_ev, self.peak, self.minfree = every, threading.Event(), 0.0, 100
+
+    def run(self):
+        while not self.stop_ev.is_set():
+            u, f = mem_snapshot()
+            if u is not None:
+                self.peak, self.minfree = max(self.peak, u), min(self.minfree, f)
+            self.stop_ev.wait(self.every)
+
+    def stop(self):
+        self.stop_ev.set()
+        if self.is_alive():
+            self.join(timeout=15)
+
+
+class Lock:
+    def __init__(self, wait_s=600):
+        os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+        self.f = open(LOCK, "w")
+        t0 = time.time()
+        while True:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError:
+                if time.time() - t0 > wait_s:
+                    raise SystemExit("another local-batch run holds the lock for more than %d s; stopping" % wait_s)
+                time.sleep(5)
+
+
+class ModelSession:
+    """Makes sure the wanted model is loaded, remembers whether it changed anything, restores the default at the end.
+    Without lms, it only checks that the server answers and lists the model, and changes nothing."""
+
+    def __init__(self, key, ctx, par):
+        self.key, self.ctx, self.par = key, ctx, par
+        self.model_key = MODELS[key]
+        self.changed = False
+        self.ident = None
+        self.eff_parallel = par
+        self.load_seconds = 0.0
+
+    def _find(self, ident):
+        for m in chat_models():
+            if m.get("identifier") == ident:
+                return m
+        return None
+
+    def prepare(self):
+        if requests is None:
+            raise SystemExit("the Python package requests is not installed (pip install requests)")
+        if not MANAGED:
+            listed = server_models()
+            if listed is None:
+                raise SystemExit("no local model server answers at %s; the local tier is not available" % API)
+            if self.model_key not in listed:
+                raise SystemExit("the server at %s does not list %s; load it there first (it lists: %s)"
+                                 % (API, self.model_key, ", ".join(x for x in listed if x)))
+            self.ident = self.model_key
+            return
+        if self.key == DEFAULT_KEY:
+            m = self._find(DEFAULT_ID)
+            if m and m.get("modelKey") == self.model_key and m.get("contextLength", 0) >= self.ctx:
+                self.ident = DEFAULT_ID
+                self.eff_parallel = min(self.par, m.get("parallel") or 1)
+                return
+        want_ident = "batch-" + self.key
+        m = self._find(want_ident)
+        if m and m.get("modelKey") == self.model_key and m.get("contextLength", 0) >= self.ctx \
+                and (m.get("parallel") or 1) >= self.par:
+            self.ident = want_ident
+            return
+        # a swap is needed: never unload someone else's model
+        waited = 0
+        while True:
+            others = [m for m in chat_models()
+                      if not (m.get("identifier", "").startswith("batch-")
+                              or (m.get("identifier") == DEFAULT_ID and m.get("status") == "idle"))]
+            if not others:
+                break
+            if waited >= 600:
+                raise SystemExit("model busy: %s is loaded and in use by another job; waited 10 min, stopping"
+                                 % ", ".join("%s (%s)" % (m.get("identifier"), m.get("status")) for m in others))
+            eprint("another job's model is loaded (%s); waiting 2 min" % [m.get("identifier") for m in others])
+            time.sleep(120)
+            waited += 120
+        la = os.getloadavg()[0]
+        if la >= LOAD_LIMIT:
+            raise SystemExit("load average %.1f is %.0f or more; not loading a model now" % (la, LOAD_LIMIT))
+        self.changed = True
+        t0 = time.time()
+        for attempt in range(2):
+            for m in chat_models():
+                subprocess.run([LMS, "unload", m["identifier"]], capture_output=True, text=True, timeout=300)
+            t0 = time.time()
+            r = subprocess.run([LMS, "load", self.model_key, "--identifier", want_ident, "-c", str(self.ctx),
+                                "--parallel", str(self.par), "-y"], capture_output=True, text=True, timeout=900)
+            m = self._find(want_ident)
+            if r.returncode == 0 and m and m.get("contextLength") == self.ctx:
+                self.load_seconds = time.time() - t0
+                self.ident = want_ident
+                self.eff_parallel = self.par
+                return
+            time.sleep(10)
+        raise SystemExit("could not load %s as %s with context %d" % (self.model_key, want_ident, self.ctx))
+
+    def restore(self):
+        if not self.changed:
+            return
+        self.changed = False
+        try:
+            for m in chat_models():
+                subprocess.run([LMS, "unload", m["identifier"]], capture_output=True, text=True, timeout=300)
+            r = subprocess.run([LMS, "load", MODELS[DEFAULT_KEY], "--identifier", DEFAULT_ID, "-c", str(DEFAULT_CTX),
+                                "--parallel", str(DEFAULT_PAR), "-y"], capture_output=True, text=True, timeout=900)
+            m = self._find(DEFAULT_ID)
+            ok = bool(m and m.get("contextLength") == DEFAULT_CTX and m.get("parallel") == DEFAULT_PAR)
+            eprint("restored local-default: %s" % ("confirmed by lms ps" if ok else "NOT CONFIRMED, check lms ps"))
+            eprint(subprocess.run([LMS, "ps"], capture_output=True, text=True).stdout)
+        except Exception as e:
+            eprint("restore failed: %s" % e)
+
+
+# ---------- text and schema helpers ----------
+_TYPO = {"\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201c": '"', "\u201d": '"', "\u201e": '"',
+         "\u00ab": '"', "\u00bb": '"', "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-",
+         "\u2014": "-", "\u2212": "-", "\u00ad": "", "\u200b": ""}
+
+
+def normtext(s):
+    s = unicodedata.normalize("NFKC", "".join(_TYPO.get(c, c) for c in str(s)))
+    return re.sub(r"\s+", " ", s).strip().casefold()
+
+
+def validate(v, s, path="$"):
+    """Small JSON schema checker (type, enum, const, properties, required, additionalProperties,
+    items, min/maxItems, min/maxLength, minimum/maximum). Returns an error string or None."""
+    t = s.get("type")
+    types = t if isinstance(t, list) else ([t] if t else [])
+    if types:
+        ok = False
+        for x in types:
+            if (x == "string" and isinstance(v, str)) or (x == "object" and isinstance(v, dict)) \
+               or (x == "array" and isinstance(v, list)) or (x == "boolean" and isinstance(v, bool)) \
+               or (x == "integer" and isinstance(v, int) and not isinstance(v, bool)) \
+               or (x == "number" and isinstance(v, (int, float)) and not isinstance(v, bool)) \
+               or (x == "null" and v is None):
+                ok = True
+        if not ok:
+            return "%s: expected %s" % (path, "/".join(types))
+    if "enum" in s and v not in s["enum"]:
+        return "%s: value not in enum" % path
+    if "const" in s and v != s["const"]:
+        return "%s: value is not the constant" % path
+    if isinstance(v, str):
+        if "minLength" in s and len(v) < s["minLength"]:
+            return "%s: shorter than %d" % (path, s["minLength"])
+        if "maxLength" in s and len(v) > s["maxLength"]:
+            return "%s: longer than %d" % (path, s["maxLength"])
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        if "minimum" in s and v < s["minimum"]:
+            return "%s: below minimum" % path
+        if "maximum" in s and v > s["maximum"]:
+            return "%s: above maximum" % path
+    if isinstance(v, dict):
+        props = s.get("properties", {})
+        for k in s.get("required", []):
+            if k not in v:
+                return "%s: missing %s" % (path, k)
+        for k, x in v.items():
+            if k in props:
+                e = validate(x, props[k], path + "." + k)
+                if e:
+                    return e
+            elif s.get("additionalProperties") is False:
+                return "%s: extra field %s" % (path, k)
+    if isinstance(v, list):
+        if "minItems" in s and len(v) < s["minItems"]:
+            return "%s: fewer than %d items" % (path, s["minItems"])
+        if "maxItems" in s and len(v) > s["maxItems"]:
+            return "%s: more than %d items" % (path, s["maxItems"])
+        if "items" in s:
+            for i, x in enumerate(v):
+                e = validate(x, s["items"], "%s[%d]" % (path, i))
+                if e:
+                    return e
+    return None
+
+
+def collect(v, parts):
+    """All string values under a dot path; lists are walked through."""
+    if not parts:
+        if isinstance(v, str):
+            return [v]
+        if isinstance(v, list):
+            return [x for x in v if isinstance(x, str)]
+        return []
+    if isinstance(v, list):
+        return [y for x in v for y in collect(x, parts)]
+    if isinstance(v, dict) and parts[0] in v:
+        return collect(v[parts[0]], parts[1:])
+    return []
+
+
+def check_verbatim(answer, fields, text):
+    nt = normtext(text)
+    for f in fields:
+        for s in collect(answer, f.split(".")):
+            if normtext(s) and normtext(s) not in nt:
+                return "verbatim: %s is not in the text: %.60s" % (f, s)
+    return None
+
+
+# ---------- one item ----------
+def ask(item, a, sess, task, schema, stop):
+    t0 = time.time()
+    base = {k: v for k, v in item.items() if k != "text"}
+    est = len(item["text"]) / 3.0 + len(task) / 3.0 + len(json.dumps(schema)) / 3.0 + a.max_tokens
+    if est > a.context:
+        return dict(base, status="unsure", reason="too long", answer=None, seconds=0.0, model=None)
+    user = item["text"]
+    system = task
+    body = {"model": sess.ident, "temperature": 0, "max_tokens": a.max_tokens}
+    if a.think:
+        # thinking on: no response_format, because under a JSON schema LM Studio's grammar leaves Qwen no room
+        # to think (measured 16 Nov 2026: 15 tokens, no reasoning); the schema goes into the prompt instead
+        system = task + "\n\nReturn only one JSON object that matches this JSON schema, no other text:\n" + json.dumps(schema)
+    else:
+        body["response_format"] = {"type": "json_schema", "json_schema": {"name": "out", "strict": True, "schema": schema}}
+    body["messages"] = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    last = "no attempt"
+    for attempt in range(3):
+        if stop.is_set():
+            return dict(base, status="error", reason="stopped", answer=None, seconds=time.time() - t0, model=None)
+        try:
+            r = requests.post(API + "/chat/completions", json=body, timeout=900)
+            if r.status_code != 200:
+                last = "http %s %s" % (r.status_code, r.text[:150])
+                time.sleep(3 + 10 * attempt)
+                continue
+            j = r.json()
+            ch = j["choices"][0]
+            model = j.get("model") or ""
+            usage = j.get("usage", {})
+            if model and model not in (sess.ident, sess.model_key):
+                return dict(base, status="error", reason="answered by %s, not by %s" % (model, sess.ident),
+                            answer=None, seconds=time.time() - t0, model=model)
+            msg = ch["message"]
+            txt = _think.sub("", msg.get("content") or "").strip()
+            if not txt:
+                txt = (msg.get("reasoning_content") or "").strip()
+            extra = {"finish": ch.get("finish_reason"), "completion_tokens": usage.get("completion_tokens")}
+            if ch.get("finish_reason") == "length":
+                return dict(base, status="unsure", reason="cut off at token limit", answer=None,
+                            seconds=time.time() - t0, model=model, **extra)
+            i = txt.find("{")
+            try:
+                ans = json.loads(txt[i:txt.rfind("}") + 1]) if i >= 0 else None
+            except ValueError:
+                ans = None
+            if ans is None:
+                last = "no valid json"
+                continue
+            err = validate(ans, schema)
+            if err:
+                return dict(base, status="unsure", reason="schema: " + err, answer=ans,
+                            seconds=time.time() - t0, model=model, **extra)
+            if a.verbatim:
+                err = check_verbatim(ans, a.verbatim, item["text"])
+                if err:
+                    return dict(base, status="unsure", reason=err, answer=ans, seconds=time.time() - t0,
+                                model=model, **extra)
+            return dict(base, status="ok", answer=ans, seconds=time.time() - t0, model=model, **extra)
+        except Exception as e:
+            last = "%s %s" % (type(e).__name__, str(e)[:120])
+            time.sleep(5 + 15 * attempt)
+    return dict(base, status="error", reason=last, answer=None, seconds=time.time() - t0, model=None)
+
+
+# ---------- run ----------
+def read_jsonl(p):
+    out = []
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        out.append(json.loads(line))
+                    except ValueError:
+                        pass
+    return out
+
+
+def cmd_run(a):
+    task = open(a.task, encoding="utf-8").read().strip()
+    schema = json.load(open(a.schema, encoding="utf-8"))
+    if not os.path.exists(a.inp):
+        raise SystemExit("input file not found: %s" % a.inp)
+    items = read_jsonl(a.inp)
+    for it in items:
+        if "id" not in it or "text" not in it:
+            raise SystemExit("every input line needs id and text")
+    a.verbatim = [x for x in (a.verbatim or "").split(",") if x]
+    done = {}
+    for r in read_jsonl(a.out):
+        done[r["id"]] = r
+    todo = [it for it in items if done.get(it["id"], {}).get("status") != "ok"]
+    lock = Lock()
+    sess = ModelSession(a.model, a.context, a.parallel)
+    stop = threading.Event()
+    sampler = MemSampler()
+    results = {}
+    t_wall = time.time()
+
+    def on_term(*_):
+        stop.set()
+        raise KeyboardInterrupt()
+    signal.signal(signal.SIGTERM, on_term)
+    try:
+        if todo:
+            sess.prepare()
+            sampler.start()
+            t_wall = time.time()
+            wl = threading.Lock()
+            os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+            with cf.ThreadPoolExecutor(max_workers=max(1, sess.eff_parallel)) as ex, open(a.out, "a", encoding="utf-8") as fo:
+                futs = [ex.submit(ask, it, a, sess, task, schema, stop) for it in todo]
+                try:
+                    for f in cf.as_completed(futs):
+                        r = f.result()
+                        results[r["id"]] = r
+                        with wl:
+                            fo.write(json.dumps(r, ensure_ascii=False) + "\n")
+                            fo.flush()
+                except KeyboardInterrupt:
+                    stop.set()
+                    for f in futs:
+                        f.cancel()
+                    raise
+        wall = time.time() - t_wall
+    finally:
+        sampler.stop()
+        if a.keep_loaded and sess.changed:
+            eprint("keeping %s loaded (--keep-loaded); run `local-batch restore` when the chain is done" % sess.ident)
+        else:
+            sess.restore()
+    # tidy the output: one line per id, the latest, in input order
+    latest = dict(done)
+    latest.update(results)
+    with open(a.out, "w", encoding="utf-8") as fo:
+        for it in items:
+            if it["id"] in latest:
+                fo.write(json.dumps(latest[it["id"]], ensure_ascii=False) + "\n")
+    rs = list(results.values())
+    counts = {}
+    for r in rs:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    secs = [r["seconds"] for r in rs if r.get("seconds")]
+    summary = {"label": a.label, "model": a.model, "items_run": len(rs), "skipped_already_ok": len(items) - len(todo),
+               "counts": counts, "mean_seconds": round(statistics.mean(secs), 2) if secs else None,
+               "median_seconds": round(statistics.median(secs), 2) if secs else None,
+               "wall_minutes": round(wall / 60, 2), "items_per_minute": round(len(rs) / (wall / 60), 2) if rs and wall > 0 else None,
+               "parallel_used": sess.eff_parallel, "context": a.context, "load_seconds": round(sess.load_seconds, 1),
+               "peak_used_gb": round(sampler.peak, 1) if sampler.peak else None,
+               "min_free_pct": sampler.minfree if sampler.peak else None}
+    if a.sample:
+        ok = [r for r in latest.values() if r.get("status") == "ok"]
+        by_id = {it["id"]: it for it in items}
+        random.Random(0).shuffle(ok)
+        with open(a.out + ".sample.jsonl", "w", encoding="utf-8") as fs:
+            for r in ok[:a.sample]:
+                fs.write(json.dumps(dict(r, input_text=by_id[r["id"]]["text"]), ensure_ascii=False) + "\n")
+    try:
+        os.makedirs(os.path.dirname(LOGFILE), exist_ok=True)
+        with open(LOGFILE, "a") as fl:
+            fl.write(json.dumps(dict(summary, ts=time.strftime("%Y-%m-%d %H:%M:%S"))) + "\n")
+    except Exception:
+        pass
+    print(json.dumps(summary))
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="local-batch")
+    sp = p.add_subparsers(dest="cmd", required=True)
+    sp.add_parser("status")
+    sp.add_parser("restore", help="load the default model under its default identifier unless it is already there (needs lms)")
+    r = sp.add_parser("run")
+    r.add_argument("--model", choices=sorted(MODELS), required=True)
+    r.add_argument("--task", required=True)
+    r.add_argument("--schema", required=True)
+    r.add_argument("--in", dest="inp", required=True)
+    r.add_argument("--out", required=True)
+    r.add_argument("--verbatim", default="")
+    r.add_argument("--context", type=int, default=DEFAULT_CTX)
+    r.add_argument("--parallel", type=int, default=DEFAULT_PAR)
+    r.add_argument("--max-tokens", type=int, default=1200)
+    r.add_argument("--no-think", action="store_true", help="accepted for clarity: structured (schema) mode never lets Qwen think; "
+                   "chat_template_kwargs and /no_think were measured to change nothing there")
+    r.add_argument("--think", action="store_true", help="Qwen thinking ON: plain mode with the schema in the prompt, answer parsed and validated by code")
+    r.add_argument("--sample", type=int, default=0)
+    r.add_argument("--label", default="")
+    r.add_argument("--keep-loaded", action="store_true", help="skip the restore of the default model (for chained runs; finish with `local-batch restore`)")
+    a = p.parse_args()
+    if a.cmd == "status":
+        print(json.dumps(status_text(), indent=1))
+        return 0
+    if a.cmd == "restore":
+        if not MANAGED:
+            print("lms not found at %s: nothing to restore, the server is used as it is" % LMS)
+            return 0
+        lock = Lock()
+        s = ModelSession(DEFAULT_KEY, DEFAULT_CTX, DEFAULT_PAR)
+        m = s._find(DEFAULT_ID)
+        if m and m.get("modelKey") == MODELS[DEFAULT_KEY] and m.get("contextLength") == DEFAULT_CTX and m.get("parallel") == DEFAULT_PAR:
+            print("local-default already in place")
+            return 0
+        s.changed = True
+        s.restore()
+        return 0
+    return cmd_run(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
